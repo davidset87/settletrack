@@ -1,0 +1,50 @@
+name: Deploy frontend to AWS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'settletrack-frontend/**'
+      - '.github/workflows/deploy-frontend.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+defaults:
+  run:
+    working-directory: settletrack-frontend
+
+jobs:
+  deploy:
+    # Skipped until the AWS variables are configured in the repository.
+    if: ${{ vars.AWS_ROLE_ARN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: settletrack-frontend/package-lock.json
+
+      - run: npm ci
+
+      - name: Unit tests
+        run: npx ng test --no-watch
+
+      - name: Production build
+        run: npx ng build
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: eu-north-1
+
+      - name: Upload to S3
+        run: aws s3 sync dist/settletrack-frontend/browser s3://${{ vars.S3_BUCKET }} --delete
+
+      - name: Invalidate CloudFront cache
+        run: aws cloudfront create-invalidation --distribution-id ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }} --paths "/*"
