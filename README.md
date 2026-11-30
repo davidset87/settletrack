@@ -1,24 +1,23 @@
 # SettleTrack
 
-A securities settlement tracker: an Angular dashboard on top of an ASP.NET Core API, built to mirror the kind of back-office tooling used in post-trade operations.
+**Securities settlement tracker** — a full-stack portfolio project inspired by post-trade processing: trades are captured, matched and settled (or failed) through a strict state machine.
 
-A trade moves through a strict lifecycle (`Pending → Matched → Settled`, or `Failed`). The API enforces the rules, and the UI only offers the actions that are valid for each trade.
+**Live demo:** https://d779thtz8w681.cloudfront.net
+**API:** https://settletrack-api-davidset.azurewebsites.net/api/trades
 
-**Live API:** https://settletrack-api-davidset.azurewebsites.net/api/trades/summary
-*(Free App Service plan: the first request after inactivity can take 10 to 20 seconds.)*
+> The API runs on a free Azure plan: the first request after a period of inactivity can take 10–20 seconds (cold start).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Browser["Browser"] --> Web["Angular 21 SPA<br/>(AWS S3 + CloudFront)"]
-    Web -->|HTTPS / JSON| Api["ASP.NET Core 10 API<br/>(Azure App Service)"]
-    Api --> Db[("SQLite<br/>EF Core")]
-    GH["GitHub Actions"] -->|tests + deploy| Api
-    GH -->|tests + build + deploy| Web
+    U[Browser] -->|HTTPS| CF[CloudFront]
+    CF -->|Origin Access Control| S3[(S3 private bucket<br/>Angular build)]
+    U -->|REST / JSON| API[ASP.NET Core Web API<br/>Azure App Service]
+    API --> DB[(SQLite via EF Core)]
+    GH[GitHub Actions] -->|OIDC, no stored keys| S3
+    GH -->|publish profile| API
 ```
-
-> Status: the API is deployed on Azure. The AWS front-end deployment is in progress.
 
 ## Trade lifecycle
 
@@ -33,67 +32,70 @@ stateDiagram-v2
     Failed --> [*]
 ```
 
-`Settled` and `Failed` are final. The rule lives in the domain entity (`Trade.TransitionTo`), so no controller or service can bypass it. An invalid transition returns **409 Conflict** with a `ProblemDetails` body.
-
-## Features
-
-- Dashboard with summary cards: total, per status, settlement rate, trades due today and overdue
-- Filter by status and ISIN prefix
-- Action buttons generated from `allowedTransitions` returned by the API
-- "New trade" form with reactive-form validation (ISIN format, currency code, no past settlement date)
-- Server-side validation errors displayed in the UI
+`Settled` and `Failed` are final. An invalid transition returns **409 Conflict** (RFC 7807 ProblemDetails). The rules live in the domain entity (`Trade`), not in the controller.
 
 ## API
 
 | Method | Route | Description |
-|--------|-------|-------------|
-| GET | `/api/trades?status=&isin=` | List trades, optional filters |
-| GET | `/api/trades/summary` | Counts, settlement rate, due today, overdue |
-| GET | `/api/trades/{id}` | One trade |
-| POST | `/api/trades` | Create a trade (400 on validation errors) |
-| PATCH | `/api/trades/{id}/status` | Change status (409 if the transition is not allowed) |
+|---|---|---|
+| GET | `/api/trades` | List trades (optional `status` and `isin` filters) |
+| GET | `/api/trades/summary` | Counts per status, settlement rate, due today, overdue |
+| POST | `/api/trades` | Create a trade (starts as `Pending`) |
+| PATCH | `/api/trades/{id}/status` | Move a trade to a new status (validated by the state machine) |
+
+Validation errors return **400** with details; unknown ids return **404**.
 
 ## Tech stack
 
-- **Backend:** ASP.NET Core Web API (.NET 10), EF Core 10 with SQLite, `ProblemDetails` error handling, `TimeProvider` for testable dates
-- **Frontend:** Angular 21 (standalone components, signals, new control flow, reactive forms, typed `HttpClient`)
-- **Tests:** xUnit (23 tests: domain rules and services on in-memory SQLite) and Vitest (11 tests: API client, form validation, app)
-- **CI/CD:** GitHub Actions: tests and deployment for the API (Azure App Service), tests and build for the front end
-- **Cloud:** Azure App Service (API), AWS S3 + CloudFront (front end)
+- **Backend:** C# / .NET 10, ASP.NET Core Web API, EF Core 10, SQLite, `TimeProvider` for testable dates
+- **Frontend:** Angular 21 (standalone components, signals, reactive forms, new control flow)
+- **Tests:** xUnit (31 tests, including API integration tests with `WebApplicationFactory`) and Vitest (11 tests)
+- **Cloud:** Azure App Service (API), AWS S3 + CloudFront (frontend)
+- **CI/CD:** GitHub Actions — three workflows (see below)
 
-## Run it locally
+## CI/CD
 
-Prerequisites: .NET 10 SDK, Node.js 22+, Angular CLI.
+| Workflow | Trigger | What it does |
+|---|---|---|
+| `Frontend CI` | push / PR on the frontend | `npm ci`, unit tests, production build |
+| `Deploy API to Azure` | push on `SettleTrack.Api/**` or `SettleTrack.Tests/**` | runs the 31 tests, publishes, deploys to Azure App Service |
+| `Deploy frontend to AWS` | push on `settletrack-frontend/**` | tests, build, `s3 sync`, CloudFront invalidation |
+
+The AWS deployment uses **GitHub OIDC**: no AWS access keys are stored in GitHub. The IAM role can only be assumed by the `main` branch of this repository and has a least-privilege policy (one bucket, one distribution). The S3 bucket is private and only readable by the CloudFront distribution (Origin Access Control).
+
+`infra/aws-setup.sh` creates all AWS resources (bucket, OAC, distribution, OIDC provider, role) and is safe to re-run.
+
+## Run locally
 
 ```powershell
-# Terminal 1: API on http://localhost:5001
+# API (http://localhost:5000 or the port shown in the console)
 dotnet run --project SettleTrack.Api
 
-# Terminal 2: front end on http://localhost:4200
+# Frontend
 cd settletrack-frontend
-npm install
-ng serve
+npm ci
+npm start
 ```
-
-The database (`settletrack.db`) is created and seeded with 12 sample trades on first start.
 
 ## Run the tests
 
 ```powershell
-dotnet test
+dotnet test SettleTrack.Tests          # 31 xUnit tests
 cd settletrack-frontend
-ng test --no-watch
+npx ng test --no-watch                 # 11 Vitest tests
 ```
 
 ## Design decisions
 
-- **Business rules in the domain, not in the controller.** The state machine is in `Trade`, covered by unit tests.
-- **The API drives the UI.** The front end does not duplicate the transition rules: it renders `allowedTransitions` from the response.
-- **Testable time.** "Due today" and "overdue" use an injected `TimeProvider`, so tests control the date.
-- **Configuration through environment.** CORS origin and connection string come from app settings, not code.
+- **State machine in the domain**: transitions are enforced by the `Trade` entity, so every entry point respects them.
+- **ProblemDetails everywhere**: consistent error format (400, 404, 409).
+- **Integration tests on a real pipeline**: each test run uses a temporary SQLite file through `WebApplicationFactory`.
+- **Private bucket + CloudFront OAC**: the site is never served directly from S3.
+- **Keyless deployment**: OIDC instead of long-lived credentials.
 
 ## Known limitations
 
-- SQLite is used to keep the project simple. On Azure it is stored in `/home`, which persists across deployments, but a production system would use a managed database.
-- No authentication: this is a demo, not a multi-user system.
-- The free hosting plan puts the API to sleep after inactivity.
+- SQLite is used for simplicity; a production system would use a managed relational database.
+- No authentication or multi-user support.
+- The API runs on a free plan with cold starts.
+- No custom domain; the site uses the default CloudFront URL.
